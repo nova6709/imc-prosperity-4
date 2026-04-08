@@ -20,7 +20,7 @@
 
 ```bash
 
-git clone https://github.com/YOUR\_TEAM/prosperity4.git
+git clone https://github.com/nova6709/prosperity4.git
 
 cd prosperity4
 
