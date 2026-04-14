@@ -148,7 +148,7 @@ class OsmiumModel(MarketModel):
     def __init__(self):
         super().__init__(
             product="ASH_COATED_OSMIUM",
-            pos_limit=50,
+            pos_limit=80,
             inner_spread=4,    # inner bot at FV +/- 4
             outer_spread=8,    # outer bot at FV +/- 8 (total spread ~16)
             inner_qty=15,      # large wall orders (this is the "wall" the strategy detects)
@@ -193,7 +193,7 @@ class PepperRootModel(MarketModel):
     def __init__(self):
         super().__init__(
             product="INTARIAN_PEPPER_ROOT",
-            pos_limit=50,
+            pos_limit=80,
             inner_spread=3,    # inner bot at FV +/- 3
             outer_spread=6,    # outer bot at FV +/- 6 (total spread ~12-13)
             inner_qty=12,      # wall orders
@@ -358,19 +358,29 @@ def run_session(trader, models: List[MarketModel], seed: int
             cash += cash_delta
             own_trades_d[product] = trades
 
-        # Bot taker flow
+        # Bot taker flow (two-sided: bots can buy from us OR sell to us)
         for m in models:
             if random.random() < m.taker_prob:
                 pos = positions[m.product]
                 fv = fair_values[m.product]
-                if pos < m.pos_limit and random.random() < 0.5:
+                if random.random() < 0.5:
+                    # Bot buys from us (hits our ask)
                     ask = int(fv) + int(m.inner_spread)
                     qty = random.randint(1, m.taker_qty)
-                    cap = m.pos_limit + pos
+                    cap = m.pos_limit + pos  # sell capacity
                     qty = min(qty, cap)
                     if qty > 0:
                         cash += ask * qty
                         positions[m.product] -= qty
+                else:
+                    # Bot sells to us (hits our bid)
+                    bid = int(fv) - int(m.inner_spread)
+                    qty = random.randint(1, m.taker_qty)
+                    cap = m.pos_limit - pos  # buy capacity
+                    qty = min(qty, cap)
+                    if qty > 0:
+                        cash -= bid * qty
+                        positions[m.product] += qty
 
         # Mark-to-market
         mtm = cash
@@ -459,7 +469,7 @@ def main():
     print(f"{'='*60}\n")
 
     trader = load_trader(args.trader)
-    models = [EmeraldsModel(), TomatoesModel(), OsmiumModel(), PepperRootModel()]
+    models = [OsmiumModel(), PepperRootModel()]
 
     all_pnls = []
     product_pnls = {m.product: [] for m in models}
