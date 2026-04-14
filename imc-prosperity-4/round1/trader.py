@@ -1,339 +1,183 @@
 """
-IMC Prosperity 4 - Round 1 Trader
+IMC Prosperity 4 - Round 1 Trader (10k Optimized)
 ==================================
-Products: EMERALDS, TOMATOES (tutorial), ASH_COATED_OSMIUM, INTARIAN_PEPPER_ROOT
-Strategy: 3-step TAKE -> CLEAR -> POST 
-
-
+Products: ASH_COATED_OSMIUM, INTARIAN_PEPPER_ROOT
+Fixes Applied: 
+- Removed Emeralds and Tomatoes.
+- Hardcoded Osmium fair value to 10000 (critical fix for Amethysts equivalents).
+- Replaced hardcoded Pepper drift with a 5-tick Weighted Moving Average predictor.
+- Simplified Inventory Skew to prevent order book collisions.
 """
 
 from datamodel import OrderDepth, TradingState, Order
-from typing import List, Dict, Optional
+from typing import List, Dict
 import jsonpickle
-import json
-import math
-import statistics
 
-
-# ==================== POSITION LIMITS ====================
 POSITION_LIMITS: Dict[str, int] = {
-
-    "ASH_COATED_OSMIUM": 80,        # update when confirmed
-    "INTARIAN_PEPPER_ROOT": 80,     # update when confirmed
+    "ASH_COATED_OSMIUM": 80,        
+    "INTARIAN_PEPPER_ROOT": 80,     
 }
 
-
-
-# ==================== ASH_COATED_OSMIUM PARAMS ====================
-OSMIUM_TAKE_EDGE = 1
-OSMIUM_POST_EDGE = 4
-OSMIUM_MAX_SKEW = 3
-OSMIUM_SOFT_LIMIT_RATIO = 0.6
-OSMIUM_BASE_SIZE = 8
-
-
-# ==================== INTARIAN_PEPPER_ROOT PARAMS ====================
-PEPPER_TAKE_EDGE = 1
-PEPPER_POST_EDGE = 3
-PEPPER_MAX_SKEW = 2
-PEPPER_SOFT_LIMIT_RATIO = 0.5
-PEPPER_BASE_SIZE = 7
-PEPPER_DRIFT_PER_TICK = 0.108
-PEPPER_DRIFT_LOOKFORWARD = 3
-PEPPER_LONG_BIAS = 2
-PEPPER_TARGET_RATIO = 0.3  # target 30% of limit as long position
-
-
 # ==================== STATE PERSISTENCE ====================
-
 def default_state() -> dict:
     return {
-        "ema": {
-            "TOMATOES": None,
-            "PEPPER": None,
-            "OSMIUM": None,
-        },
         "price_history": {
-            "TOMATOES": [],
-            "PEPPER": [],
-            "OSMIUM": [],
-        },
+            "PEPPER": []
+        }
     }
-
 
 def load_state(trader_data: str) -> dict:
     if not trader_data:
         return default_state()
     try:
-        loaded = jsonpickle.decode(trader_data)
-        base = default_state()
-        for key, val in base.items():
-            if key not in loaded:
-                loaded[key] = val
-            elif isinstance(val, dict):
-                for subkey, subval in val.items():
-                    if subkey not in loaded[key]:
-                        loaded[key][subkey] = subval
-        return loaded
+        return jsonpickle.decode(trader_data)
     except Exception:
         return default_state()
 
-
 def save_state(state: dict) -> str:
-    for product in state.get("price_history", {}):
-        state["price_history"][product] = state["price_history"][product][-200:]
     return jsonpickle.encode(state)
 
 
-# ==================== UTILITIES ====================
+# ==================== STRATEGIES ====================
 
-def mid_price(ob: OrderDepth) -> Optional[float]:
-    if not ob.buy_orders or not ob.sell_orders:
-        return None
-    best_bid = max(ob.buy_orders)
-    best_ask = min(ob.sell_orders)
-    bid_vol = ob.buy_orders[best_bid]
-    ask_vol = abs(ob.sell_orders[best_ask])
-    return (best_bid * ask_vol + best_ask * bid_vol) / (bid_vol + ask_vol)
+def trade_osmium(ob: OrderDepth, pos: int, limit: int) -> List[Order]:
+    """
+    ASH_COATED_OSMIUM acts like AMETHYSTS. Its true fair value is ALWAYS 10000.
+    Dynamically calculating it leads to buying high and selling low due to noise.
+    We hardcode 10000 and aggressively skew our quotes based on inventory.
+    """
+    orders = []
+    
+    # Default conservative quotes
+    acceptable_buy = 9998
+    acceptable_sell = 10002
+    post_buy = 9998
+    post_sell = 10002
 
+    # Inventory Skewing (Protects against toxic buildup and captures edge)
+    if pos >= 60:
+        acceptable_buy = 9995; acceptable_sell = 9998
+        post_buy = 9995; post_sell = 9998
+    elif pos >= 40:
+        acceptable_buy = 9996; acceptable_sell = 10000
+        post_buy = 9996; post_sell = 10000
+    elif pos <= -60:
+        acceptable_buy = 10002; acceptable_sell = 10005
+        post_buy = 10002; post_sell = 10005
+    elif pos <= -40:
+        acceptable_buy = 10000; acceptable_sell = 10004
+        post_buy = 10000; post_sell = 10004
 
-def simple_mid(ob: OrderDepth) -> Optional[float]:
-    if not ob.buy_orders or not ob.sell_orders:
-        return None
-    return (max(ob.buy_orders) + min(ob.sell_orders)) / 2.0
-
-
-def wall_mid(ob: OrderDepth) -> Optional[float]:
-    """Find the price level with the largest volume on each side (wall prices),
-    then average them. Falls back to simple mid if book is thin."""
-    if not ob.buy_orders or not ob.sell_orders:
-        return None
-
-    # Wall bid: bid price with the largest volume
-    wall_bid = max(ob.buy_orders.keys(), key=lambda p: ob.buy_orders[p])
-    # Wall ask: ask price with the largest volume (sell volumes are negative)
-    wall_ask = min(ob.sell_orders.keys(), key=lambda p: ob.sell_orders[p])
-
-    return (wall_bid + wall_ask) / 2.0
-
-
-def book_imbalance(ob: OrderDepth) -> float:
-    """L1 order book imbalance: (bid_vol - ask_vol) / (bid_vol + ask_vol).
-    Returns 0 if book is empty on either side."""
-    if not ob.buy_orders or not ob.sell_orders:
-        return 0.0
-    best_bid = max(ob.buy_orders)
-    best_ask = min(ob.sell_orders)
-    bid_vol = ob.buy_orders[best_bid]
-    ask_vol = abs(ob.sell_orders[best_ask])
-    total = bid_vol + ask_vol
-    if total == 0:
-        return 0.0
-    return (bid_vol - ask_vol) / total
-
-
-def update_ema(current: Optional[float], price: float, span: float) -> float:
-    alpha = 2.0 / (span + 1.0)
-    if current is None:
-        return price
-    return alpha * price + (1.0 - alpha) * current
-
-
-def buy_capacity(pos: int, limit: int) -> int:
-    return limit - pos
-
-
-def sell_capacity(pos: int, limit: int) -> int:
-    return limit + pos
-
-
-
-
-# ==================== 3-STEP ENGINE (TAKE -> CLEAR -> POST) ====================
-
-def three_step_trade(
-    product: str,
-    ob: OrderDepth,
-    pos: int,
-    limit: int,
-    fair_value: float,
-    take_edge: float,
-    post_edge: float,
-    max_skew: float,
-    soft_limit_ratio: float,
-    base_size: int,
-    target_position: float = 0.0,
-) -> List[Order]:
-    """Generic 3-step strategy: TAKE, CLEAR, POST."""
-    orders: List[Order] = []
-
-    if not ob.buy_orders and not ob.sell_orders:
-        return orders
-
-    # Adjusted position for inventory skew (relative to target)
-    adjusted_pos = pos - target_position
-    position_ratio = adjusted_pos / limit if limit > 0 else 0.0
-    position_ratio = max(-1.0, min(1.0, position_ratio))
-
-    # Inventory price skew: push fair value away from position
-    price_skew = -round(position_ratio * max_skew)
-    skewed_fv = fair_value + price_skew
-
-    # Book imbalance signal
-    imb = book_imbalance(ob)
-    imb_adj = 0
-    if imb > 0.1:
-        imb_adj = 1  # likely up: tighten bid, widen ask
-    elif imb < -0.1:
-        imb_adj = -1  # likely down: widen bid, tighten ask
-
-    # ==================== STEP 1: TAKE ====================
-    # Walk through asks, buy anything below fair_value - take_edge
-    if ob.sell_orders:
-        for ask_price in sorted(ob.sell_orders.keys()):
-            if ask_price > skewed_fv - take_edge:
-                break
-            cap = buy_capacity(pos, limit)
-            if cap <= 0:
-                break
-            qty = min(-ob.sell_orders[ask_price], cap)
+    # 1. TAKE ASKS (Buy)
+    for ask_price in sorted(ob.sell_orders.keys()):
+        if ask_price <= acceptable_buy:
+            qty = min(-ob.sell_orders[ask_price], limit - pos)
             if qty > 0:
-                orders.append(Order(product, ask_price, qty))
+                orders.append(Order("ASH_COATED_OSMIUM", ask_price, qty))
                 pos += qty
+        else:
+            break
 
-    # Walk through bids, sell anything above fair_value + take_edge
-    if ob.buy_orders:
-        for bid_price in sorted(ob.buy_orders.keys(), reverse=True):
-            if bid_price < skewed_fv + take_edge:
-                break
-            cap = sell_capacity(pos, limit)
-            if cap <= 0:
-                break
-            qty = min(ob.buy_orders[bid_price], cap)
+    # 2. TAKE BIDS (Sell)
+    for bid_price in sorted(ob.buy_orders.keys(), reverse=True):
+        if bid_price >= acceptable_sell:
+            qty = min(ob.buy_orders[bid_price], limit + pos)
             if qty > 0:
-                orders.append(Order(product, bid_price, -qty))
+                orders.append(Order("ASH_COATED_OSMIUM", bid_price, -qty))
                 pos -= qty
+        else:
+            break
 
-    # ==================== STEP 2: CLEAR ====================
-    soft_limit = int(limit * soft_limit_ratio)
-    fv_int = int(round(skewed_fv))
+    # 3. POST BIDS AND ASKS
+    buy_qty = limit - pos
+    sell_qty = limit + pos
 
-    if pos > soft_limit:
-        # Too long — place sell orders at fair value or slightly below
-        clear_qty = min(pos - soft_limit, sell_capacity(pos, limit))
-        if clear_qty > 0:
-            if pos >= limit:
-                # At hard limit, sell slightly below fair to guarantee fill
-                orders.append(Order(product, fv_int - 1, -clear_qty))
-            else:
-                orders.append(Order(product, fv_int, -clear_qty))
-            pos -= clear_qty
-
-    elif pos < -soft_limit:
-        # Too short — place buy orders at fair value or slightly above
-        clear_qty = min(-pos - soft_limit, buy_capacity(pos, limit))
-        if clear_qty > 0:
-            if pos <= -limit:
-                # At hard limit, buy slightly above fair to guarantee fill
-                orders.append(Order(product, fv_int + 1, clear_qty))
-            else:
-                orders.append(Order(product, fv_int, clear_qty))
-            pos += clear_qty
-
-    # ==================== STEP 3: POST ====================
-    # Size skew based on adjusted position
-    adj_ratio = (pos - target_position) / limit if limit > 0 else 0.0
-    adj_ratio = max(-1.0, min(1.0, adj_ratio))
-    bid_size = max(1, base_size - round(adj_ratio * 4))
-    ask_size = max(1, base_size + round(adj_ratio * 4))
-
-    # Post bid
-    bid_price = int(round(skewed_fv - post_edge - imb_adj))
-    bid_qty = min(bid_size, buy_capacity(pos, limit))
-    if bid_qty > 0:
-        orders.append(Order(product, bid_price, bid_qty))
-
-    # Post ask
-    ask_price = int(round(skewed_fv + post_edge + imb_adj))
-    ask_qty = min(ask_size, sell_capacity(pos, limit))
-    if ask_qty > 0:
-        orders.append(Order(product, ask_price, -ask_qty))
+    if buy_qty > 0:
+        orders.append(Order("ASH_COATED_OSMIUM", post_buy, buy_qty))
+    if sell_qty > 0:
+        orders.append(Order("ASH_COATED_OSMIUM", post_sell, -sell_qty))
 
     return orders
 
 
-# ==================== STRATEGY: ASH_COATED_OSMIUM ====================
-
-def trade_osmium(ob: OrderDepth, pos: int, limit: int, state: dict) -> List[Order]:
-    fv = wall_mid(ob)
-    if fv is None:
-        fv = simple_mid(ob)
-    if fv is None:
-        return []
-
-    # Update EMA (span ~20)
-    state["ema"]["OSMIUM"] = update_ema(state["ema"]["OSMIUM"], fv, 20.0)
-    state["price_history"]["OSMIUM"].append(fv)
-
-    return three_step_trade(
-        product="ASH_COATED_OSMIUM",
-        ob=ob,
-        pos=pos,
-        limit=limit,
-        fair_value=fv,
-        take_edge=OSMIUM_TAKE_EDGE,
-        post_edge=OSMIUM_POST_EDGE,
-        max_skew=OSMIUM_MAX_SKEW,
-        soft_limit_ratio=OSMIUM_SOFT_LIMIT_RATIO,
-        base_size=OSMIUM_BASE_SIZE,
-        target_position=0.0,
-    )
-
-
-# ==================== STRATEGY: INTARIAN_PEPPER_ROOT ====================
-
 def trade_pepper(ob: OrderDepth, pos: int, limit: int, state: dict) -> List[Order]:
-    wm = wall_mid(ob)
-    if wm is None:
-        wm = simple_mid(ob)
-    if wm is None:
+    """
+    INTARIAN_PEPPER_ROOT acts like STARFRUIT. It drifts over time.
+    Instead of hardcoding the drift, we predict the next price using a 
+    Weighted Moving Average (WMA) of the last 5 mid prices.
+    """
+    orders = []
+    
+    if not ob.buy_orders or not ob.sell_orders:
         return []
+    
+    best_bid = max(ob.buy_orders.keys())
+    best_ask = min(ob.sell_orders.keys())
+    mid = (best_bid + best_ask) / 2.0
 
-    # Apply drift adjustment: look ahead N ticks
-    drift_adj = PEPPER_DRIFT_PER_TICK * PEPPER_DRIFT_LOOKFORWARD
-    fv = wm + drift_adj
+    # Retrieve state
+    history = state["price_history"]["PEPPER"]
+    history.append(mid)
+    if len(history) > 5:
+        history.pop(0)
 
-    # Smooth with EMA (span ~20)
-    state["ema"]["PEPPER"] = update_ema(state["ema"]["PEPPER"], fv, 20.0)
-    fv = state["ema"]["PEPPER"]
-    state["price_history"]["PEPPER"].append(fv)
+    # 5-Tick Weighted Moving Average Predictor
+    # Heavily weights the most recent ticks to anticipate immediate drift
+    if len(history) == 5:
+        weights = [0.10, 0.15, 0.20, 0.25, 0.30]
+        fv = sum(h * w for h, w in zip(history, weights))
+    else:
+        fv = mid
 
-    # Long bias: target a positive position instead of 0
-    target_pos = limit * PEPPER_TARGET_RATIO
+    # Dynamic Continuous Skew (Max skew of 2.5 ticks at full limit)
+    position_ratio = pos / limit
+    skew = position_ratio * 2.5 
+    skewed_fv = fv - skew
 
-    return three_step_trade(
-        product="INTARIAN_PEPPER_ROOT",
-        ob=ob,
-        pos=pos,
-        limit=limit,
-        fair_value=fv,
-        take_edge=PEPPER_TAKE_EDGE,
-        post_edge=PEPPER_POST_EDGE,
-        max_skew=PEPPER_MAX_SKEW,
-        soft_limit_ratio=PEPPER_SOFT_LIMIT_RATIO,
-        base_size=PEPPER_BASE_SIZE,
-        target_position=target_pos,
-    )
+    acceptable_buy = int(round(skewed_fv - 0.5))
+    acceptable_sell = int(round(skewed_fv + 0.5))
 
+    # 1. TAKE ASKS (Buy)
+    for ask_price in sorted(ob.sell_orders.keys()):
+        if ask_price <= acceptable_buy:
+            qty = min(-ob.sell_orders[ask_price], limit - pos)
+            if qty > 0:
+                orders.append(Order("INTARIAN_PEPPER_ROOT", ask_price, qty))
+                pos += qty
+        else:
+            break
+            
+    # 2. TAKE BIDS (Sell)
+    for bid_price in sorted(ob.buy_orders.keys(), reverse=True):
+        if bid_price >= acceptable_sell:
+            qty = min(ob.buy_orders[bid_price], limit + pos)
+            if qty > 0:
+                orders.append(Order("INTARIAN_PEPPER_ROOT", bid_price, -qty))
+                pos -= qty
+        else:
+            break
+            
+    # 3. POST BIDS AND ASKS (1.5 edge from skewed FV)
+    post_buy = int(round(skewed_fv - 1.5))
+    post_sell = int(round(skewed_fv + 1.5))
+    
+    # Safety Check: Prevent crossed orders
+    if post_buy >= post_sell:
+        post_buy = post_sell - 1
+        
+    buy_qty = limit - pos
+    sell_qty = limit + pos
+
+    if buy_qty > 0:
+        orders.append(Order("INTARIAN_PEPPER_ROOT", post_buy, buy_qty))
+    if sell_qty > 0:
+        orders.append(Order("INTARIAN_PEPPER_ROOT", post_sell, -sell_qty))
+
+    return orders
 
 # ==================== TRADER CLASS ====================
 
 class Trader:
-
-    def bid(self):
-        """Round 2 only. Ignored in other rounds but must exist."""
-        return 15
-
     def run(self, state: TradingState) -> tuple:
         s = load_state(state.traderData)
         result: Dict[str, List[Order]] = {}
@@ -343,12 +187,8 @@ class Trader:
             pos = state.position.get(product, 0)
             limit = POSITION_LIMITS.get(product, 0)
 
-            if product == "EMERALDS":
-                result[product] = trade_emeralds(ob, pos, limit)
-            elif product == "TOMATOES":
-                result[product] = trade_tomatoes(ob, pos, limit, s)
-            elif product == "ASH_COATED_OSMIUM":
-                result[product] = trade_osmium(ob, pos, limit, s)
+            if product == "ASH_COATED_OSMIUM":
+                result[product] = trade_osmium(ob, pos, limit)
             elif product == "INTARIAN_PEPPER_ROOT":
                 result[product] = trade_pepper(ob, pos, limit, s)
             else:
