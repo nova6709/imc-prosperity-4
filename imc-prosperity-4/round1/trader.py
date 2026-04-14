@@ -2,10 +2,9 @@
 IMC Prosperity 4 - Round 1 Trader
 ==================================
 Products: EMERALDS, TOMATOES (tutorial), ASH_COATED_OSMIUM, INTARIAN_PEPPER_ROOT
-Strategy: 3-step TAKE -> CLEAR -> POST (TimoDiehm 2nd-place approach)
+Strategy: 3-step TAKE -> CLEAR -> POST 
 
-Only allowed imports: datamodel, typing, jsonpickle, json, math, statistics.
-NO pandas, numpy, matplotlib, plotly, or any visualization library.
+
 """
 
 from datamodel import OrderDepth, TradingState, Order
@@ -18,21 +17,11 @@ import statistics
 
 # ==================== POSITION LIMITS ====================
 POSITION_LIMITS: Dict[str, int] = {
-    "EMERALDS": 80,
-    "TOMATOES": 80,
-    "ASH_COATED_OSMIUM": 50,        # update when confirmed
-    "INTARIAN_PEPPER_ROOT": 50,     # update when confirmed
+
+    "ASH_COATED_OSMIUM": 80,        # update when confirmed
+    "INTARIAN_PEPPER_ROOT": 80,     # update when confirmed
 }
 
-
-# ==================== EMERALDS PARAMS ====================
-EMERALDS_FAIR_VALUE = 10_000
-EMERALDS_SPREAD = 1
-
-
-# ==================== TOMATOES PARAMS ====================
-TOMATOES_ALPHA = 0.15
-TOMATOES_THRESHOLD = 2.0
 
 
 # ==================== ASH_COATED_OSMIUM PARAMS ====================
@@ -158,84 +147,6 @@ def sell_capacity(pos: int, limit: int) -> int:
     return limit + pos
 
 
-# ==================== STRATEGY: EMERALDS ====================
-
-def trade_emeralds(ob: OrderDepth, pos: int, limit: int) -> List[Order]:
-    orders: List[Order] = []
-    fv = EMERALDS_FAIR_VALUE
-
-    if not ob.buy_orders and not ob.sell_orders:
-        return orders
-
-    # TAKE profitable asks
-    for ask_price in sorted(ob.sell_orders.keys()):
-        if ask_price >= fv:
-            break
-        cap = buy_capacity(pos, limit)
-        if cap <= 0:
-            break
-        qty = min(-ob.sell_orders[ask_price], cap)
-        orders.append(Order("EMERALDS", ask_price, qty))
-        pos += qty
-
-    # TAKE profitable bids
-    for bid_price in sorted(ob.buy_orders.keys(), reverse=True):
-        if bid_price <= fv:
-            break
-        cap = sell_capacity(pos, limit)
-        if cap <= 0:
-            break
-        qty = min(ob.buy_orders[bid_price], cap)
-        orders.append(Order("EMERALDS", bid_price, -qty))
-        pos -= qty
-
-    # POST resting quotes
-    bc = buy_capacity(pos, limit)
-    sc = sell_capacity(pos, limit)
-    if bc > 0:
-        orders.append(Order("EMERALDS", fv - EMERALDS_SPREAD, bc))
-    if sc > 0:
-        orders.append(Order("EMERALDS", fv + EMERALDS_SPREAD, -sc))
-
-    return orders
-
-
-# ==================== STRATEGY: TOMATOES ====================
-
-def trade_tomatoes(ob: OrderDepth, pos: int, limit: int, state: dict) -> List[Order]:
-    orders: List[Order] = []
-    mid = mid_price(ob)
-
-    if mid is None:
-        return orders
-
-    state["ema"]["TOMATOES"] = update_ema(
-        state["ema"]["TOMATOES"], mid, 1.0 / 0.15  # span ~ 1/alpha
-    )
-    state["price_history"]["TOMATOES"].append(mid)
-    ema = state["ema"]["TOMATOES"]
-
-    if not ob.sell_orders and not ob.buy_orders:
-        return orders
-
-    best_ask_price = min(ob.sell_orders) if ob.sell_orders else None
-    best_bid_price = max(ob.buy_orders) if ob.buy_orders else None
-
-    # Buy signal
-    if best_ask_price is not None and best_ask_price < ema - TOMATOES_THRESHOLD:
-        cap = buy_capacity(pos, limit)
-        if cap > 0:
-            qty = min(-ob.sell_orders[best_ask_price], cap)
-            orders.append(Order("TOMATOES", best_ask_price, qty))
-
-    # Sell signal
-    if best_bid_price is not None and best_bid_price > ema + TOMATOES_THRESHOLD:
-        cap = sell_capacity(pos, limit)
-        if cap > 0:
-            qty = min(ob.buy_orders[best_bid_price], cap)
-            orders.append(Order("TOMATOES", best_bid_price, -qty))
-
-    return orders
 
 
 # ==================== 3-STEP ENGINE (TAKE -> CLEAR -> POST) ====================
